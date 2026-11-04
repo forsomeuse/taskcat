@@ -26,6 +26,8 @@ extension TaskService {
     // MARK: Row shortcuts (same validated, durable path as the editor)
 
     func quickUpdate(_ task:ManagedTask,intent:String="update_task",patch:[String:FieldValue]=[:],dueAt:Date?=nil,text:String) async {
+        guard !workingTaskIDs.contains(task.id) else{return}
+        workingTaskIDs.insert(task.id);defer{workingTaskIDs.remove(task.id)}
         guard await waitUntilIdle() else{errorMessage=Self.busyNotice;return}
         busy=true;errorMessage=nil;defer{busy=false}
         var r=RequestRecord(id:UUID().uuidString.lowercased(),source:"menu",text:text,createdAt:ISO8601DateFormatter().string(from:Date()))

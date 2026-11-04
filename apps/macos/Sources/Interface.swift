@@ -10,6 +10,7 @@ struct HousekeeperView:View {
     @FocusState private var inputFocused:Bool
     @Namespace private var lensSpace
     @ObservedObject private var updates=UpdateService.shared
+    @StateObject private var clock=MinuteClock()
     var isPopover=false
     var openWindow:()->Void
     private var canSend:Bool {!service.uiBusy && !service.restorePending && service.isConnected && !service.inputText.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
@@ -71,11 +72,6 @@ struct HousekeeperView:View {
         }
     }
     private var taskScope:String {"\(service.taskLens.rawValue)|\(service.selectedGroup)|\(service.showTrash)|\(service.showCompleted)"}
-    private var rowsSignature:Int {
-        var h=Hasher()
-        for t in service.visibleTasks {h.combine(t.id);h.combine(t.title);h.combine(t.dueAt);h.combine(t.status);h.combine(t.progress);h.combine(t.group);h.combine(t.completed);h.combine(t.softDeleted)}
-        return h.finalize()
-    }
     private var displayedTasks:[ManagedTask] {TaskBoard.page(service.visibleTasks,expanded:service.tasksExpanded)}
     private var allTasksButton:some View {
         Button {
@@ -392,9 +388,7 @@ struct HousekeeperView:View {
                     Button("返回列表"){service.showCompleted=false;service.showTrash=false;service.taskLens = .active}.buttonStyle(.plain).foregroundStyle(palette.accent)
                 }.font(.system(size:10)).foregroundStyle(palette.muted)
             }
-            // Ticks each minute so due buckets and relative labels move on time (e.g. today → overdue).
-            // The content closure alone does not re-run when only a task's fields change, so key the view on what the rows show.
-            TimelineView(.everyMinute){context in LazyVStack(alignment:.leading,spacing:8) {
+            LazyVStack(alignment:.leading,spacing:8) {
                 if service.visibleTasks.isEmpty {
                     VStack(spacing:10) {
                         Image(systemName:service.showTrash ? "trash" : "checkmark.seal").font(.system(size:28,weight:.ultraLight)).foregroundStyle(palette.accent)
@@ -402,7 +396,7 @@ struct HousekeeperView:View {
                         Text("在上方说一句话，开始安排下一件事。").font(.system(size:10)).foregroundStyle(palette.muted)
                     }.frame(maxWidth:.infinity).padding(.vertical,30).consoleCard(radius:20)
                 }
-                let now=context.date
+                let now=clock.now
                 if usesTimeline {
                     ForEach(TaskBoard.timeline(displayedTasks,now:now),id:\.bucket){section in
                         timelineHeader(section.bucket,count:section.tasks.count)
@@ -411,8 +405,7 @@ struct HousekeeperView:View {
                 } else {
                     ForEach(displayedTasks){task in TaskRow(task:task,service:service,now:now)}
                 }
-            }.animation(reduceMotion ? nil : .spring(response:0.32,dampingFraction:0.88),value:service.visibleTasks.map(\.id))}
-            .id(rowsSignature)
+            }.animation(reduceMotion ? nil : .spring(response:0.32,dampingFraction:0.88),value:service.visibleTasks.map(\.id))
         }
     }
     private var onboarding:some View {
@@ -479,6 +472,18 @@ struct KeySurfaceTracker:NSViewRepresentable {
 }
 
 final class RowInteraction:ObservableObject {@Published var hovered=false}
+/// Ticks each minute so due buckets and relative labels move on time (e.g. today → overdue).
+/// Replaces TimelineView, whose content closure kept showing old task values until the next tick.
+final class MinuteClock:ObservableObject {
+    @Published private(set) var now=Date()
+    private var timer:Timer?
+    init() {
+        let next=Date(timeIntervalSinceReferenceDate:(Date().timeIntervalSinceReferenceDate/60).rounded(.up)*60)
+        let timer=Timer(fire:next,interval:60,repeats:true){[weak self] _ in self?.now=Date()}
+        RunLoop.main.add(timer,forMode:.common);self.timer=timer
+    }
+    deinit {timer?.invalidate()}
+}
 // Row controls stay enabled while background sync holds busy (every 12 s); the service
 // actions wait for it to finish instead of dimming and swallowing the click.
 struct TaskRow:View {
@@ -491,6 +496,9 @@ struct TaskRow:View {
     @StateObject private var interaction=RowInteraction()
     private var hovered:Bool {interaction.hovered}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var working:Bool {service.workingTaskIDs.contains(task.id)}
+    /// The state the click asked for, shown before the save is read back.
+    private var shownCompleted:Bool {service.optimisticCompleted[task.id] ?? task.completed}
     private var bucket:DueBucket {task.completed ? .none : TaskBoard.bucket(task.dueAt,now:now)}
     private var statusTone:Color {task.status == "doing" ? palette.accent : task.status == "waiting" ? palette.warning : palette.muted}
     private var rail:Color? {
@@ -504,12 +512,14 @@ struct TaskRow:View {
                 Button("恢复"){Task{await service.restore(task)}}.font(.system(size:11)).disabled(task.conflicted)
             } else {
                 Button{Task{await service.complete(task)}}label:{
-                    CheckRing(progress:task.progress,completed:task.completed,tone:statusTone,hovered:hovered,palette:palette).frame(width:30,height:30).contentShape(Circle())
+                    CheckRing(progress:task.progress,completed:shownCompleted,tone:statusTone,hovered:hovered && !working,palette:palette).frame(width:30,height:30).contentShape(Circle())
+                        .scaleEffect(working && service.optimisticCompleted[task.id] == true ? 1.08 : 1)
+                        .animation(reduceMotion ? nil : .spring(response:0.25,dampingFraction:0.6),value:shownCompleted)
                 }.buttonStyle(.plain).disabled(task.conflicted).help(task.completed ? "任务已完成" : "完成任务").accessibilityLabel("完成任务：\(task.title)")
             }
             Button{service.beginEdit(task)}label:{
                 VStack(alignment:.leading,spacing:7) {
-                    Text(task.title).font(.system(size:14.5,weight:.semibold)).lineSpacing(3).strikethrough(task.completed).foregroundStyle(task.completed ? palette.muted : palette.text).fixedSize(horizontal:false,vertical:true)
+                    Text(task.title).font(.system(size:14.5,weight:.semibold)).lineSpacing(3).strikethrough(shownCompleted).foregroundStyle(shownCompleted ? palette.muted : palette.text).fixedSize(horizontal:false,vertical:true)
                     ViewThatFits(in:.horizontal) {
                         HStack(spacing:8){taskMetadata}
                         VStack(alignment:.leading,spacing:5){taskMetadata}
@@ -543,7 +553,9 @@ struct TaskRow:View {
                         Button("移入回收站",role:.destructive){service.destructiveAction = .deleteTask(task)}
                     }
                 } label:{Image(systemName:"ellipsis").frame(width:26,height:28).contentShape(Rectangle())}.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .opacity(hovered ? 1 : 0.45).disabled(task.conflicted).help("任务操作")
+                    .opacity(working ? 0 : hovered ? 1 : 0.45).disabled(task.conflicted || working).help("任务操作")
+                    // Saving this row: a spinner sits where the menu was, so the click visibly took.
+                    .overlay {if working {ProgressView().controlSize(.small).help("正在保存")}}
             }.fixedSize(horizontal:true,vertical:false)
         }.padding(.leading,14).padding(.trailing,10).padding(.vertical,12)
             .overlay(alignment:.leading) {

@@ -50,6 +50,11 @@ final class TaskService: ObservableObject {
     @Published var keyDraft=""
     @Published var settingsNotice=""
     @Published var tasks:[ManagedTask]=[]
+    /// Tasks with a write in flight: rows show it at once (spinner, expected check state) instead of waiting for EventKit.
+    @Published var workingTaskIDs:Set<String>=[]
+    @Published var optimisticCompleted:[String:Bool]=[:]
+    /// Our own saves already re-read the list; the change notice they trigger is skipped so the next click doesn't wait on it.
+    var lastLocalWrite=Date.distantPast
     @Published var isConnected=false
     @Published var busy=false
     /// True while the periodic sync refresh holds `busy`. It still excludes concurrent writes,
@@ -123,7 +128,8 @@ final class TaskService: ObservableObject {
             // WeChat now runs in-process; the local socket the Python worker used is gone.
             for stale in ["command.sock","command-token.json"] {try? FileManager.default.removeItem(at:AppPaths.runtime.appendingPathComponent(stale))}
             refreshObserver=NotificationCenter.default.addObserver(forName:.EKEventStoreChanged,object:nil,queue:.main) { [weak self] _ in
-                Task { @MainActor in guard let self=self,self.isConnected,!self.busy else { return };try? await self.reload() }
+                // Through refresh so it holds busy: an unguarded reload could interleave with a write in flight.
+                Task { @MainActor in guard let self=self,Date().timeIntervalSince(self.lastLocalWrite)>1.5 else { return };await self.refresh(background:true) }
             }
             if EKEventStore.authorizationStatus(for:.reminder) == .fullAccess {
                 Task { await connect() }
@@ -403,7 +409,7 @@ final class TaskService: ObservableObject {
             reminders.refreshStore();try? await Task.sleep(nanoseconds:300_000_000);try await reload(sync:false)
         }
         guard tasks.contains(where:{$0.id==targetID}) else { throw AppFailure.message("保存后未读到任务，暂不确认成功。") }
-        record.phase="applied"
+        record.phase="applied";lastLocalWrite=Date()
         let saved=tasks.first{$0.id==targetID}!
         let n=taskNumbers.values[targetID].map(String.init) ?? "?"
         record.reply="已处理任务\(n)\n\n\(saved.title)\n\(saved.softDeleted ? "已移入回收站，系统提醒已同步移除" : saved.statusLabel) · \(saved.group.title)"
@@ -528,7 +534,7 @@ final class TaskService: ObservableObject {
         return nil
     }
     func beginEdit(_ task:ManagedTask) {
-        guard !task.conflicted else{return}
+        guard !task.conflicted,!workingTaskIDs.contains(task.id) else{return}
         editingTask=task;editTitle=task.title;editNotes=task.notes;editGroup=task.group.rawValue
         editStatus=task.status;editHasProgress=task.progress != nil;editProgress=Double(max(10,min(100,Int((Double(task.progress ?? 10)/10).rounded())*10)))
         editHasDue=task.dueAt != nil;editDue=task.dueAt ?? Date();editorPresented=true
@@ -537,6 +543,7 @@ final class TaskService: ObservableObject {
         if editHasProgress && editProgress==100 && editStatus != "done" && !markComplete {progressCompletionPresented=true;return}
         if markComplete {editStatus="done"}
         guard let before=editingTask else{return}
+        workingTaskIDs.insert(before.id);defer{workingTaskIDs.remove(before.id)}
         guard await waitUntilIdle() else{errorMessage=Self.busyNotice;return}
         busy=true;errorMessage=nil;processingStage="正在保存任务";defer{busy=false;processingStage=""}
         do {
@@ -580,12 +587,15 @@ final class TaskService: ObservableObject {
     }
     func restore(_ task:ManagedTask) async { await manualAction(task,intent:"restore_task",text:"恢复回收站任务") }
     func complete(_ task:ManagedTask) async {
+        guard !workingTaskIDs.contains(task.id) else{return}
         let completing = !task.completed
+        optimisticCompleted[task.id]=completing;defer{optimisticCompleted[task.id]=nil}
         await manualAction(task,intent:completing ? "complete_task" : "reopen_task",text:completing ? "手动标记完成" : "重新打开任务")
         if completing,errorMessage == nil {offerUndo(task)}
     }
     func manualAction(_ task:ManagedTask,intent:String,text:String) async {
         // Manual checkbox uses the same durable execution path without spending a model request.
+        workingTaskIDs.insert(task.id);defer{workingTaskIDs.remove(task.id)}
         guard await waitUntilIdle() else{errorMessage=Self.busyNotice;return};busy=true;errorMessage=nil;defer{busy=false}
         var r=RequestRecord(id:UUID().uuidString.lowercased(),source:"menu",text:text,createdAt:ISO8601DateFormatter().string(from:Date()))
         r.command=TaskCommand(operationId:r.id,intent:intent,taskId:task.id,patch:[:],dateText:nil,requiresConfirmation:false)
